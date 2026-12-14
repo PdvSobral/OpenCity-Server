@@ -1,147 +1,116 @@
-import requests
+"""
+Smoke test against a running server. Works with RSA_LAYER on or off (it asks /server-info).
+
+    python scripts/test_api.py                                    # http://127.0.0.1:8000
+    python scripts/test_api.py https://127.0.0.1:8000 --insecure  # self-signed certificate (scripts/run-https.sh)
+
+Behaves like the app: creates its own RSA key pair, encrypts every request with the server key
+and decrypts every answer with its own key. The full test suite is in app/tests.py.
+"""
 import json
 import os
+import ssl
+import sys
+import uuid
+import urllib.error
+import urllib.request
 
-# --- Configuration ---
-# Assume the Django server runs on localhost:8000
-BASE_URL = "http://localhost:8000/api"
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from cryptography.hazmat.primitives import serialization  # noqa: E402
 
-# --- Dummy Credentials (Replace with actual test user if available) ---
-# For testing, use values that might pass the placeholder validation
-TEST_USERNAME = "test_user"
-TEST_PASSWORD = "password123"
+from app.crypto import decrypt_json, encrypt_json, generate_private_key, load_client_public_key  # noqa: E402
 
-# --- Cryptographic Placeholders (Must match server-side placeholders) ---
-# Since the server uses placeholders, these must mirror the expected input structure.
-DUMMY_CLIENT_PUBLIC_KEY = "CLIENT_PUB_KEY_ABCD"
-# The packet format expected by _decrypt_packet in app/views.py
-# This is a placeholder and should match what the server placeholder expects
-DUMMY_ENCRYPTED_PACKET = b'dummy_encrypted_bytes' 
+BASE = (sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith('--') else 'http://127.0.0.1:8000').rstrip('/') + '/api/v1'
+CONTEXT = ssl._create_unverified_context() if '--insecure' in sys.argv else None
+
+CLIENT_KEY = generate_private_key(2048)
+CLIENT_PUBLIC_PEM = CLIENT_KEY.public_key().public_bytes(
+    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+SERVER_KEY = None  # set in main() when the RSA layer is on
 
 
-def run_test(title: str, func):
-    print("=" * 50)
-    print(f"TEST CASE: {title}")
+def call(method, path, body=None, token=None):
+    headers = {'Content-Type': 'application/json'}
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    if body is not None and SERVER_KEY is not None:
+        body = encrypt_json(body, SERVER_KEY)
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(BASE + path, data=data, headers=headers, method=method)
     try:
-        func()
-    except Exception as e:
-        print(f"!!! CRITICAL TEST FAILURE !!! Error: {e}")
-    print("=" * 50 + "\n")
+        response = urllib.request.urlopen(request, context=CONTEXT)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        raw = response.read()
+        parsed = json.loads(raw) if raw else None
+        if response.headers.get('X-OpenCity-Encrypted') == '1':
+            parsed = decrypt_json(parsed, CLIENT_KEY)
+        return response.status, parsed
 
 
-def test_base_status():
-    """Tests /api/ - server status, anonymous flag, RSA flag."""
-    try:
-        response = requests.get(f"{BASE_URL}/")
-        response.raise_for_status()
-        data = response.json()
-        print(f"SUCCESS: Server status is {data.get('status')}.")
-        print(f"INFO: Anonymous login allowed: {data.get('anonymous_allowed')}")
-        print(f"INFO: RSA layer enabled: {data.get('rsa_enabled')}")
-    except requests.exceptions.RequestException as e:
-        print(f"FAILURE: Could not connect to server at {BASE_URL}. Is the Django server running? Error: {e}")
+def check(title, status, expected):
+    mark = 'OK  ' if status == expected else 'FAIL'
+    print(f'[{mark}] {title}: {status} (expected {expected})')
+    return status == expected
 
 
-def test_public_key_endpoint():
-    """Tests /api/public-key/ - retrieves the server's RSA public key."""
-    try:
-        response = requests.get(f"{BASE_URL}/public-key/")
-        response.raise_for_status()
-        data = response.json()
-        if "server_public_key" in data:
-            print("SUCCESS: Retrieved server public key successfully.")
-            print(f"KEY_SNIPPET: {data['server_public_key'][:30]}...")
-        else:
-            print(f"FAILURE: 'server_public_key' not found in response: {data}")
-    except requests.exceptions.RequestException as e:
-        print(f"FAILURE: Could not connect to public key endpoint. Error: {e}")
+def main():
+    global SERVER_KEY
+    results = []
+    status, info = call('GET', '/server-info')
+    results.append(check('GET /server-info', status, 200))
+    print(f"       rsa_enabled={info['rsa_enabled']} anonymous_allowed={info['anonymous_allowed']}")
+    if info['rsa_enabled']:
+        status, key = call('GET', '/public-key')
+        results.append(check('GET /public-key', status, 200))
+        SERVER_KEY = load_client_public_key(key['public_key'])
+
+    if info['anonymous_allowed']:
+        status, anon = call('POST', '/auth/anonymous', {'client_public_key': CLIENT_PUBLIC_PEM})
+        results.append(check('POST /auth/anonymous', status, 201))
+        results.append(check('GET /reports as anonymous', call('GET', '/reports', token=anon['secondary_token'])[0], 200))
+
+    username = f'smoke_{uuid.uuid4().hex[:8]}'
+    status, auth = call('POST', '/auth/register',
+                        {'username': username, 'password': 'password123', 'client_public_key': CLIENT_PUBLIC_PEM})
+    results.append(check('POST /auth/register', status, 201))
+    token = auth['secondary_token']
+
+    status, categories = call('GET', '/categories', token=token)
+    results.append(check('GET /categories', status, 200))
+    results.append(check('GET /me', call('GET', '/me', token=token)[0], 200))
+
+    status, report = call('POST', '/reports', {
+        'title': 'Candeeiro avariado',
+        'description': 'O candeeiro não acende há três noites.',
+        'category_id': categories[0]['id'],
+        'latitude': 38.7223,
+        'longitude': -9.1393,
+        'address': 'Avenida da Liberdade, Lisboa',
+        'severity': 'MEDIUM',
+    }, token)
+    results.append(check('POST /reports', status, 201))
+    report_id = report['id']
+
+    results.append(check('GET /reports/{id}', call('GET', f'/reports/{report_id}', token=token)[0], 200))
+    results.append(check('POST /reports/{id}/comments',
+                         call('POST', f'/reports/{report_id}/comments', {'content': 'Teste'}, token)[0], 201))
+    results.append(check('GET /reports/{id}/comments', call('GET', f'/reports/{report_id}/comments', token=token)[0], 200))
+    results.append(check('PUT /reports/{id}/vote', call('PUT', f'/reports/{report_id}/vote', token=token)[0], 200))
+    results.append(check('DELETE /reports/{id}/vote', call('DELETE', f'/reports/{report_id}/vote', token=token)[0], 200))
+    results.append(check('GET /reports/{id}/history', call('GET', f'/reports/{report_id}/history', token=token)[0], 200))
+    results.append(check('PATCH /reports/{id}/status as user',
+                         call('PATCH', f'/reports/{report_id}/status', {'status': 'CONFIRMED'}, token)[0], 403))
+
+    status, refreshed = call('POST', '/auth/refresh', token=auth['primary_token'])
+    results.append(check('POST /auth/refresh (primary token)', status, 200))
+    results.append(check('old secondary token refused', call('GET', '/me', token=token)[0], 401))
+    results.append(check('POST /auth/logout', call('POST', '/auth/logout', token=refreshed['secondary_token'])[0], 204))
+
+    print(f'\n{sum(results)}/{len(results)} passed')
+    return 0 if all(results) else 1
 
 
-def test_anonymous_access():
-    """Tests a protected endpoint (like reports list) when anonymous access is allowed."""
-    # This assumes report_list_api is designed to accept requests without a token
-    def anonymous_call():
-        print("Attempting anonymous access to reports list...")
-        response = requests.get(f"{BASE_URL}/reports/")
-        response.raise_for_status()
-        data = response.json()
-        print("SUCCESS: Anonymous access to reports list successful.")
-        # Optionally, check content type or structure
-        # print(f"Received {len(data)} reports.")
-    run_test("Anonymous Endpoint Access (e.g., Reports List)", anonymous_call)
-
-
-def test_successful_login():
-    """Tests /api/auth/ with valid credentials (simulating successful crypto path)."""
-    def login_call():
-        print("Attempting login with VALID credentials...")
-        # The payload must match the expected input for the placeholder _decrypt_packet
-        payload = {
-            "username": TEST_USERNAME,
-            "password": TEST_PASSWORD,
-            "client_public_key": DUMMY_CLIENT_PUBLIC_KEY
-        }
-        
-        # For the placeholder, we send the data as bytes
-        response = requests.post(f"{BASE_URL}/auth/", data=json.dumps(payload).encode('utf-8'))
-        response.raise_for_status()
-        data = response.json()
-        
-        if "secondary_token" in data and "primary_token_encrypted" in data:
-            print("SUCCESS: Authentication successful. Received secondary token.")
-            print(f"Secondary Token Preview: {data['secondary_token'][:20]}...")
-        else:
-            print(f"FAILURE: Authentication succeeded but response structure was incorrect: {data}")
-            
-    run_test("Authentication - VALID Credentials", login_call)
-
-
-def test_failed_login_bad_creds():
-    """Tests /api/auth/ with invalid credentials (simulating validation failure)."""
-    def login_call():
-        print("Attempting login with INVALID credentials...")
-        payload = {
-            "username": "wrong_user",
-            "password": "wrong_password",
-            "client_public_key": DUMMY_CLIENT_PUBLIC_KEY
-        }
-        
-        response = requests.post(f"{BASE_URL}/auth/", data=json.dumps(payload).encode('utf-8'))
-        
-        # Expecting a 401 Unauthorized response
-        if response.status_code == 401:
-            data = response.json()
-            print(f"SUCCESS: Authentication failed correctly (Status 401). Reason: {data.get('error')}")
-        else:
-            print(f"FAILURE: Expected status 401, got {response.status_code} -> {response.text}")
-            
-    run_test("Authentication - INVALID Credentials", login_call)
-
-
-def test_endpoint_detail():
-    """Tests a protected-like endpoint (Reports Detail) to ensure routing works."""
-    # Note: This endpoint might still require a valid token in production
-    def detail_call():
-        print("Attempting to hit a detailed endpoint (Reports Detail)...")
-        # Assuming report ID 1 exists in your DB
-        try:
-            response = requests.get(f"{BASE_URL}/reports/1/")
-            response.raise_for_status()
-            data = response.json()
-            print("SUCCESS: Report detail fetch successful.")
-            # print(f"Data keys received: {list(data.keys())}")
-        except requests.exceptions.RequestException as e:
-            print(f"FAILURE: Could not hit report detail endpoint. Error: {e}")
-            
-    run_test("API Endpoint - Report Detail (/reports/<id>/)", detail_call)
-
-
-if __name__ == "__main__":
-    print("Starting API Test Suite...")
-    test_base_status()
-    test_public_key_endpoint()
-    test_anonymous_access()
-    test_successful_login()
-    test_failed_login_bad_creds()
-    test_endpoint_detail()
-    print("Test Suite Finished.")
+if __name__ == '__main__':
+    sys.exit(main())

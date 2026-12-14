@@ -28,7 +28,9 @@ SECRET_KEY: str = dotenv.get("SECRET_KEY", "fallback-secret-key")
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG: bool = ( int(dotenv.get("DEBUG", "0")) != 0 )
 
-ALLOWED_HOSTS: List[str] = []
+ALLOWED_HOSTS: List[str] = [
+    host.strip() for host in dotenv.get("ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if host.strip()
+]
 
 # Application definition
 
@@ -134,3 +136,29 @@ STATIC_URL: str = 'static/'
 STATICFILES_DIRS: List[PurePath] = [
     BASE_DIR / "static",
 ]
+
+# Uploaded files (report photos)
+MEDIA_URL: str = 'media/'
+MEDIA_ROOT: PurePath = BASE_DIR / "media"
+
+
+# API v1 (app/)
+def _flag(name: str, default: str) -> bool:
+    return dotenv.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+API_VERSION: str = 'v1'
+# RSA layer: request/response bodies encrypted (see app/crypto.py). On by default; 0 = plain JSON.
+RSA_LAYER: bool = _flag("RSA_LAYER", "1")
+RSA_PRIVATE_KEY_PATH: PurePath = BASE_DIR / dotenv.get("RSA_PRIVATE_KEY_PATH", "secrets/rsa/server_private.pem")
+# Anonymous sessions (read-only access without an account)
+ANONYMOUS_LOGIN: bool = _flag("ANONYMOUS_LOGIN", "1")
+# Double token: primary (long, only to refresh) and secondary (short, used on every call)
+PRIMARY_TOKEN_LIFETIME_DAYS: int = int(dotenv.get("PRIMARY_TOKEN_LIFETIME_DAYS", "30"))
+SECONDARY_TOKEN_LIFETIME_HOURS: int = int(dotenv.get("SECONDARY_TOKEN_LIFETIME_HOURS", "24"))
+# Photos travel as base64 inside the (encrypted) JSON body, so bodies can be ~2x the photo size
+DATA_UPLOAD_MAX_MEMORY_SIZE: int = 12 * 1024 * 1024
+# Pagination of lists (?page=&page_size=)
+API_PAGE_SIZE: int = 20
+API_MAX_PAGE_SIZE: int = 100
+# Largest photo accepted by POST /api/v1/reports/{id}/photos
+REPORT_PHOTO_MAX_BYTES: int = 5 * 1024 * 1024

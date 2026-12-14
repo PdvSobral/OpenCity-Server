@@ -15,6 +15,7 @@ __pycache__/
 *.log
 .run/
 secrets/prod
+secrets/rsa/
 
 # Django stuff
 /staticfiles/

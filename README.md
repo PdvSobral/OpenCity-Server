@@ -84,6 +84,65 @@ By default, the application will be available at:
 http://127.0.0.1:8000/
 ```
 
+## API v1
+All endpoints are under `/api/v1/` (see `docs/Draft_Arquitetura_API.pdf`). Requests and responses are JSON.
+
+### Settings (`.env`)
+| Variable | Default | Meaning |
+|---|---|---|
+| `RSA_LAYER` | `1` | Request and response bodies are encrypted. `0` = plain JSON. |
+| `RSA_PRIVATE_KEY_PATH` | `secrets/rsa/server_private.pem` | Server key. Create it with `python manage.py generate_rsa_keys`. |
+| `ANONYMOUS_LOGIN` | `1` | Read-only access without an account. `0` = every endpoint needs an account. |
+| `PRIMARY_TOKEN_LIFETIME_DAYS` | `30` | Lifetime of the primary token. |
+| `SECONDARY_TOKEN_LIFETIME_HOURS` | `24` | Lifetime of the secondary token. |
+
+### Sessions and double token
+`auth/register`, `auth/login` and `auth/anonymous` open a session and return two tokens:
+- **secondary token** (short): sent on every call, `Authorization: Bearer <secondary_token>`;
+- **primary token** (long): only for `POST auth/refresh` with `Authorization: Bearer <primary_token>`, which returns a new secondary token (the old one stops working).
+
+`auth/logout` ends the session (both tokens). Tokens always travel in the header, never inside the encrypted body,
+so the server knows the session and therefore which client key to use.
+
+### RSA layer (`RSA_LAYER=1`)
+1. The app creates its own RSA key pair (at least 2048 bits) and gets the server key from `GET public-key` (PEM).
+2. Every body travels as an envelope: `{"key": "...", "nonce": "...", "data": "..."}` (base64):
+   a random AES-256 key encrypts the JSON with AES-GCM (`data`, 12-byte `nonce`), and that AES key is encrypted
+   with RSA-OAEP-SHA256 (`key`).
+   - app → server: the AES key is encrypted with the **server** public key;
+   - server → app: the AES key is encrypted with the **app** public key. These responses carry the header `X-OpenCity-Encrypted: 1`.
+3. `register`, `login` and `anonymous` carry the app public key in the body: `"client_public_key": "<PEM>"`.
+   The server stores it in the session and encrypts every later answer with it.
+4. `server-info` and `public-key` are never encrypted. Errors raised before the server knows the client key
+   (bad token, body that cannot be decrypted, no session) are also plain JSON.
+
+See `app/crypto.py`; `scripts/test_api.py` is a complete client example.
+
+### Endpoints
+| Access | Method | Endpoint |
+|---|---|---|
+| Anyone, never encrypted | GET | `server-info`, `public-key` |
+| Anyone | POST | `auth/register`, `auth/login`, `auth/anonymous`, `auth/refresh` (primary token) |
+| Any session | POST | `auth/logout` |
+| Anonymous or account | GET | `categories`, `reports`, `reports/{id}`, `reports/{id}/comments`, `reports/{id}/history` |
+| Account | GET | `me` |
+| Account | POST | `reports`, `reports/{id}/comments` |
+| Account | PUT / DELETE | `reports/{id}/vote` |
+| Report author | POST | `reports/{id}/photos` (`{"photo": "<base64 JPEG/PNG/WebP>"}`) |
+| Administrator | PATCH | `reports/{id}/status` (`{"status": "CONFIRMED"}`) |
+
+Anonymous clients do not see who wrote a comment (`author_id` and `author_display_name` are `null`).
+`GET reports` accepts `?category_id=`, `?status=`, `?severity=`, `?author_id=`, `?page=` and `?page_size=`.
+Errors always have the shape `{"error": {"code": "...", "message": "...", "fields": {...}}}`.
+
+An administrator is an `app_user` whose `account_type` is `ADMIN`.
+
+Tests:
+```bash
+python manage.py test app                  # full test suite
+python scripts/test_api.py                 # smoke test against a running server
+```
+
 ## Resetting the Database
 
 ### Warnings

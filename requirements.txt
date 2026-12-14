@@ -4,3 +4,8 @@ psycopg2==2.9.13
 psycopg2-binary==2.9.13
 python-dotenv==1.2.4
 sqlparse==0.6.0
+django-extensions==4.1
+cryptography==51.0.1
+# TODO: add Pillow to fully validate report photos (decode the image, limit size, strip EXIF).
+# See validate_photo() in app/validators.py.
+# Pillow

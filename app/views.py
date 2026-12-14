@@ -1,195 +1,405 @@
-from datetime import datetime, timedelta
-from django.http import JsonResponse
-from django.db import transaction
-from django.db.models import QuerySet, Prefetch
-from app.models import *
-import json
-import os
-# Placeholder for a proper token/encryption library (e.g., PyJWT, Cryptography)
-# These functions will require real implementation later.
-from django.views.decorators.csrf import csrf_exempt
+"""
+API v1 endpoints, following docs/Draft_Arquitetura_API.pdf.
 
-# --- Configuration Simulation ---
-# In a real Django project, these would come from settings.py
-ANONYMOUS_LOGIN_ALLOWED: bool = (os.environ.get("ANONYMOUS_LOGIN", "False") == "True")
-RSA_LAYER_ENABLED: bool = (os.environ.get("RSA_LAYER", "False") == "True")
+Access is set with decorators (app/authentication.py):
+    @api([...])            every endpoint: methods, JSON errors, RSA layer (request.data is already decrypted)
+    @anonymous_allowed     anonymous sessions or accounts (read-only endpoints)
+    @login_required        account only
+    @admin_required        administrator account only
+When one URL serves several methods, each method goes to its own function with its own decorator.
+"""
+import hashlib
+import uuid
+from typing import Optional
 
-if RSA_LAYER_ENABLED:
-    # Placeholder Keys (In production, these must be loaded securely from files/vaults)
-    PUBLIC_RSA_KEY: str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A..." # Placeholder
-    PRIVATE_RSA_KEY: str = "-----BEGIN PRIVATE KEY-----..." # Placeholder
+from django.conf import settings
+from django.core.files.base import ContentFile
+from django.db import IntegrityError, transaction
+from django.db.models import BooleanField, Count, Exists, OuterRef, QuerySet, Value
+from django.http import HttpRequest, HttpResponse
+from django.utils import timezone
 
-# --- CRYPTOGRAPHIC PLACEHOLDERS ---
-def _decrypt_packet(encrypted_packet: bytes) -> dict:
-    """
-    [PLACEHOLDER] Decrypts the incoming packet using the private key.
-    Expected structure of decrypted payload: {username: str, password: str, client_public_key: str}
-    """
-    print("!!! WARNING: Using placeholder decryption. Real crypto needed here. !!!")
-    # Simulate successful decryption for testing framework
-    return {"username": "test_user", "password": "password123", "client_public_key": "CLIENT_PUB_KEY_ABCD"}
+from app import crypto
+from app.authentication import (PRIMARY, admin_required, anonymous_allowed, api, create_session,
+                                hash_password, login_required, refresh_secondary_token, verify_password)
+from app.models import (AccountType, AppUser, Report, ReportCategory, ReportComment, ReportPhoto,
+                        ReportStatusHistory, ReportStatusType, ReportVote)
+from app.responses import (ApiError, Forbidden, NotAuthenticated, NotFound, ValidationError,
+                           format_datetime, no_content, ok, paginate)
+from app.serializers import (category_to_dict, comment_to_dict, history_to_dict, photo_to_dict,
+                             report_to_dict, session_to_dict, user_to_dict)
+from app.validators import Validator, validate_photo
 
-def _encrypt_token(payload: dict, public_key: str) -> str:
-    """
-    [PLACEHOLDER] Encrypts the token/payload using the client's public key.
-    Returns the encrypted payload string.
-    """
-    print("!!! WARNING: Using placeholder token encryption. Real crypto needed here. !!!")
-    return f"ENCRYPTED_TOKEN_FOR_{public_key}"
+DB = 'app_db'  # every model of this app lives here (project/db_routers.py)
 
-def _generate_jwt_token(user_id: str, claims: dict, lifetime_days: int) -> str:
-    """
-    [PLACEHOLDER] Generates a signed JWT token (the primary token).
-    """
-    # In a real system, this uses signature algorithms (e.g., HS256)
-    return f"JWT_PRIMARY_TOKEN_{user_id}_{claims['exp']}"
+# apenas minúsculas. underscore, tracinho e números. tem de ter entre 6 a 30 caracteres
+USERNAME_PATTERN = r'[a-z0-9_\-]{6,30}'
+USERNAME_MESSAGE = 'Use 6 to 30 characters: lowercase letters, digits, "_" or "-".'
 
-def _generate_short_lived_token(primary_token: str, lifetime_days: int) -> str:
-    """
-    Creates a smaller token based on the primary token's context.
-    """
-    return f"JWT_SECONDARY_TOKEN_FROM_{primary_token[:10]}"
 
-# --- Core Views ---
+# --- Helpers ----------------------------------------------------------------------------------------
 
-def api_base(request):
-    # Endpoint for status - safe to be anonymous
-    return JsonResponse({
-        "status": "HEALTHY", # to make ENUM
-        "anonymous_allowed": ANONYMOUS_LOGIN_ALLOWED,
-        "rsa_enabled": RSA_LAYER_ENABLED,
-        "version": 1.0
+def _client_public_key(request: HttpRequest) -> str:
+    """Client RSA key to store in the session (already validated by @api(key_in_body=True))."""
+    return request.data['client_public_key'].strip() if request.encrypted else ''
+
+
+def _report_queryset(request: HttpRequest) -> QuerySet:
+    queryset = (
+        Report.objects
+        .select_related('status')
+        .annotate(vote_count=Count('votes', distinct=True))
+        .order_by('-created_at', '-id')
+    )
+    if request.app_user is not None:
+        has_voted = Exists(ReportVote.objects.filter(report=OuterRef('pk'), user=request.app_user))
+    else:
+        has_voted = Value(False, output_field=BooleanField())
+    return queryset.annotate(has_voted=has_voted)
+
+
+def _get_report(request: HttpRequest, report_id: uuid.UUID) -> Report:
+    report = _report_queryset(request).filter(pk=report_id).first()
+    if report is None:
+        raise NotFound('Report not found.')
+    return report
+
+
+# --- Server (never encrypted: the app needs them before it has a session) ---------------------------
+
+@api(['GET'], encrypted=False)
+def server_info(request: HttpRequest) -> HttpResponse:
+    return ok({
+        'name': 'OpenCity API',
+        'api_version': settings.API_VERSION,
+        'server_time': format_datetime(timezone.now()),
+        'rsa_enabled': settings.RSA_LAYER,
+        'anonymous_allowed': settings.ANONYMOUS_LOGIN,
     })
 
-def get_public_key(request):
-    # Endpoint to expose the server's public key if advanced layer is enabled
-    if not RSA_LAYER_ENABLED:
-        return JsonResponse({"error": "RSA layer is not enabled."}, status=403)
-    return JsonResponse({
-        "server_public_key": PUBLIC_RSA_KEY,
-        "info": "Public key for client-to-server encrypted communication."
+
+@api(['GET'], encrypted=False)
+def public_key(request: HttpRequest) -> HttpResponse:
+    if not settings.RSA_LAYER:
+        raise NotFound('The RSA layer is not enabled on this server.')
+    return ok({
+        'public_key': crypto.server_public_key_pem(),
+        'format': 'PEM (SubjectPublicKeyInfo)',
+        'encryption': 'RSA-OAEP-SHA256 (AES key) + AES-256-GCM (content)',
     })
 
-# --- Authentication Endpoint ---
-@csrf_exempt
-def authenticate_api(request):
-    if not RSA_LAYER_ENABLED:
-        return JsonResponse({"error": "RSA authentication layer not enabled."}, status=501)
+
+# --- Authentication ---------------------------------------------------------------------------------
+# register / login / anonymous: the client sends its RSA public key in the body ("client_public_key"),
+# so the server can encrypt the answer (and every later answer of this session).
+
+@api(['POST'], key_in_body=True)
+def register(request: HttpRequest) -> HttpResponse:
+    v = Validator(request.data)
+    username = v.string('username', max_length=30, pattern=USERNAME_PATTERN, pattern_message=USERNAME_MESSAGE)
+    password = v.string('password', min_length=8, max_length=128, strip=False)
+    display_name = v.string('display_name', required=False, max_length=200)
+    v.raise_if_errors()
+
+    if AppUser.objects.filter(username=username).exists():
+        raise ValidationError({'username': 'This username is already taken.'})
 
     try:
-        # 1. Receive and Decrypt Packet
-        raw_packet = request.body 
-        decrypted_data = _decrypt_packet(raw_packet)
-        username = decrypted_data.get("username")
-        password = decrypted_data.get("password")
-        client_public_key = decrypted_data.get("client_public_key")
-        
-        if not client_public_key:
-             return JsonResponse({"error": "Missing client public key."}, status=400)
+        with transaction.atomic(using=DB):
+            user = AppUser.objects.create(
+                username=username,
+                display_name=display_name or username,
+                password_hash=hash_password(password),
+                account_type=AccountType.objects.get(name=AccountType.USER),
+            )
+            session, primary, secondary = create_session(user, _client_public_key(request))
+    except IntegrityError:
+        # Two registrations with the same username at the same time
+        raise ValidationError({'username': 'This username is already taken.'})
+    return ok(session_to_dict(session, primary, secondary), status=201)
 
-        # 2. Validate Credentials (Real validation against AppUser model)
-        if not username or not password:
-            return JsonResponse({"error": "Username and password are required."}, status=401)
-        
-        # ****************************************
-        # REAL CREDENTIAL CHECK GOES HERE (e.g., AppUser.objects.get(username=username, password_hash=hash(password)))
-        # ****************************************
-        # For now, we assume success if they made it past the placeholder decryption
-        
-        # 3. Generate Primary Token (1 Month)
-        print(f"Attempting to generate primary token for {username}...")
-        primary_token = _generate_jwt_token(
-            user_id=username,
-            claims={"exp": datetime.now() + timedelta(days=30)},
-            lifetime_days=30
+
+@api(['POST'], key_in_body=True)
+def login(request: HttpRequest) -> HttpResponse:
+    v = Validator(request.data)
+    username = v.string('username', max_length=30)
+    password = v.string('password', max_length=128, strip=False)
+    v.raise_if_errors()
+
+    user = AppUser.objects.select_related('account_type').filter(username=username.lower()).first()
+    if not verify_password(user, password):
+        raise ApiError(401, 'invalid_credentials', 'Wrong username or password.')
+    session, primary, secondary = create_session(user, _client_public_key(request))
+    return ok(session_to_dict(session, primary, secondary))
+
+
+@api(['POST'], key_in_body=True)
+def anonymous(request: HttpRequest) -> HttpResponse:
+    """Session without an account: read-only access (only when ANONYMOUS_LOGIN=1)."""
+    if not settings.ANONYMOUS_LOGIN:
+        raise Forbidden('This server does not allow anonymous access.')
+    session, primary, secondary = create_session(None, _client_public_key(request))
+    return ok(session_to_dict(session, primary, secondary), status=201)
+
+
+@api(['POST'], token=PRIMARY)
+def refresh(request: HttpRequest) -> HttpResponse:
+    """Authorization: Bearer <PRIMARY token>  ->  new secondary token (the old one stops working)."""
+    if request.auth_session is None:
+        raise NotAuthenticated(message='Send the primary token to refresh the session.')
+    secondary = refresh_secondary_token(request.auth_session)
+    return ok(session_to_dict(request.auth_session, None, secondary))
+
+
+@api(['POST'])
+def logout(request: HttpRequest) -> HttpResponse:
+    """Ends the session: both tokens stop working."""
+    if request.auth_session is None:
+        raise NotAuthenticated()
+    request.auth_session.delete()
+    return no_content()
+
+
+@api(['GET'])
+@login_required
+def me(request: HttpRequest) -> HttpResponse:
+    return ok(user_to_dict(request.app_user))
+
+
+# --- Categories -------------------------------------------------------------------------------------
+
+@api(['GET'])
+@anonymous_allowed
+def categories(request: HttpRequest) -> HttpResponse:
+    return ok([category_to_dict(c) for c in ReportCategory.objects.order_by('name')])
+
+
+# --- Reports ----------------------------------------------------------------------------------------
+
+@api(['GET', 'POST'])
+def reports(request: HttpRequest) -> HttpResponse:
+    if request.method == 'POST':
+        return _create_report(request)
+    return _list_reports(request)
+
+
+@anonymous_allowed
+def _list_reports(request: HttpRequest) -> HttpResponse:
+    """Filters: ?category_id= ?status= ?severity= ?author_id=  Pagination: ?page= ?page_size="""
+    queryset = _report_queryset(request)
+    errors = {}
+
+    category_id = request.GET.get('category_id')
+    if category_id:
+        if category_id.isdigit():
+            queryset = queryset.filter(category_id=int(category_id))
+        else:
+            errors['category_id'] = 'Must be an integer.'
+
+    status_name = request.GET.get('status')
+    if status_name:
+        queryset = queryset.filter(status__name=status_name.upper())
+
+    severity = request.GET.get('severity')
+    if severity:
+        severity = severity.upper()
+        if severity in dict(Report.SEVERITY_CHOICES):
+            queryset = queryset.filter(severity=severity)
+        else:
+            errors['severity'] = f'Must be one of: {", ".join(dict(Report.SEVERITY_CHOICES))}.'
+
+    author_id = request.GET.get('author_id')
+    if author_id:
+        try:
+            queryset = queryset.filter(creator_id=uuid.UUID(author_id))
+        except ValueError:
+            errors['author_id'] = 'Must be a UUID.'
+
+    if errors:
+        raise ValidationError(errors, 'Invalid filters.')
+
+    page, info = paginate(request, queryset)
+    return ok({**info, 'results': [report_to_dict(r) for r in page]})
+
+
+@login_required
+def _create_report(request: HttpRequest) -> HttpResponse:
+    v = Validator(request.data)
+    title = v.string('title', max_length=250)
+    description = v.string('description', required=False, max_length=5000)
+    category_id = v.integer('category_id', min_value=1)
+    latitude = v.number('latitude', min_value=-90, max_value=90)
+    longitude = v.number('longitude', min_value=-180, max_value=180)
+    address = v.string('address', required=False, max_length=255, default='')
+    severity = v.choice('severity', dict(Report.SEVERITY_CHOICES), required=False,
+                        default=Report.SEVERITY_MEDIUM)
+    if category_id is not None and 'category_id' not in v.errors \
+            and not ReportCategory.objects.filter(pk=category_id).exists():
+        v.add_error('category_id', 'This category does not exist.')
+    v.raise_if_errors()
+
+    reported = ReportStatusType.objects.get(name=ReportStatusType.REPORTED)
+    with transaction.atomic(using=DB):
+        report = Report.objects.create(
+            creator=request.app_user,
+            category_id=category_id,
+            title=title,
+            description=description,
+            latitude=latitude,
+            longitude=longitude,
+            address=address,
+            severity=severity,
+            status=reported,
         )
-        
-        # 4. Encrypt Primary Token with Client's Public Key
-        encrypted_primary_token = _encrypt_token(
-            payload={"token": primary_token}, 
-            public_key=client_public_key
-        )
-        
-        # 5. Generate Small Token (1 Day)
-        secondary_token = _generate_short_lived_token(
-            primary_token=primary_token, 
-            lifetime_days=1
-        )
-        return JsonResponse({
-            "primary_token_encrypted": encrypted_primary_token,
-            "secondary_token": secondary_token, # Send the usable short-term token
-            "info": "Authentication successful. Use the secondary token for API calls."
-        })
-    except Exception as e:
-        # Catch any crypto or validation errors
-        return JsonResponse({"error": f"Authentication failed: {str(e)}"}, status=401)
+        # The first history entry is the creation of the report
+        ReportStatusHistory.objects.create(report=report, new_status=reported, changed_by=request.app_user)
+
+    return ok(report_to_dict(_get_report(request, report.id)), status=201)
 
 
-# --- Existing Reports/Markers API (Kept for consistency) ---
+@api(['GET'])
+@anonymous_allowed
+def report_detail(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    report = _get_report(request, report_id)
+    data = report_to_dict(report)
+    data['photos'] = [photo_to_dict(p, request) for p in report.photos.order_by('created_at')]
+    return ok(data)
 
-def report_list_api(request):
-    reports = Report.objects.all().select_related('creator', 'category')
-    
-    data = [{
-        'id': str(report.id),
-        'title': report.title,
-        'description': report.description,
-        'gps_coords': str(report.gps_coords) if report.gps_coords else None,
-        'category_name': report.category.name if report.category else None,
-        'created_at': report.created_at.isoformat()
-    } for report in reports]
-    
-    return JsonResponse(data, safe=False)
 
-def report_detail_api(request, report_id):
+# --- Comments ---------------------------------------------------------------------------------------
+
+@api(['GET', 'POST'])
+def report_comments(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    if request.method == 'POST':
+        return _create_comment(request, report_id)
+    return _list_comments(request, report_id)
+
+
+@anonymous_allowed
+def _list_comments(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    report = _get_report(request, report_id)
+    queryset = (
+        ReportComment.objects
+        .filter(report=report)
+        .select_related('comment_user')
+        .order_by('created_at', 'id')
+    )
+    page, info = paginate(request, queryset)
+    hide_author = request.app_user is None  # anonymous clients do not see names
+    return ok({**info, 'results': [comment_to_dict(c, hide_author) for c in page]})
+
+
+@login_required
+def _create_comment(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    report = _get_report(request, report_id)
+    v = Validator(request.data)
+    content = v.string('content', max_length=2000)
+    reply_to_raw = v.string('reply_to_id', required=False)
+    reply_to: Optional[ReportComment] = None
+    if reply_to_raw and 'reply_to_id' not in v.errors:
+        try:
+            reply_to = ReportComment.objects.filter(pk=uuid.UUID(reply_to_raw), report=report).first()
+        except ValueError:
+            pass
+        if reply_to is None:
+            v.add_error('reply_to_id', 'There is no comment with this id on this report.')
+    v.raise_if_errors()
+
+    comment = ReportComment.objects.create(
+        comment_user=request.app_user,
+        report=report,
+        reply_to=reply_to,
+        content=content,
+    )
+    return ok(comment_to_dict(comment), status=201)
+
+
+# --- History ----------------------------------------------------------------------------------------
+
+@api(['GET'])
+@anonymous_allowed
+def report_history(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    report = _get_report(request, report_id)
+    entries = (
+        ReportStatusHistory.objects
+        .filter(report=report)
+        .select_related('new_status')
+        .order_by('changed_at', 'id')
+    )
+    return ok([history_to_dict(e) for e in entries])
+
+
+# --- Votes ------------------------------------------------------------------------------------------
+
+@api(['PUT', 'DELETE'])
+@login_required
+def report_vote(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    """PUT adds the vote of the user, DELETE removes it. Both are idempotent."""
+    report = _get_report(request, report_id)
+    if request.method == 'PUT':
+        try:
+            with transaction.atomic(using=DB):
+                ReportVote.objects.get_or_create(report=report, user=request.app_user)
+        except IntegrityError:
+            pass  # the same user voted twice at the same time: the vote exists, which is what PUT wants
+    else:
+        ReportVote.objects.filter(report=report, user=request.app_user).delete()
+
+    report = _get_report(request, report_id)
+    return ok({
+        'report_id': str(report.id),
+        'has_voted': report.has_voted,
+        'vote_count': report.vote_count,
+    })
+
+
+# --- Photos -----------------------------------------------------------------------------------------
+
+@api(['POST'])
+@login_required
+def report_photos(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    """JSON {"photo": "<base64 of a JPEG/PNG/WebP>"}. Only the author of the report."""
+    report = _get_report(request, report_id)
+    if report.creator_id != request.app_user.id:
+        raise Forbidden('Only the author of the report can add photos.')
+
+    content, content_type = validate_photo(request.data.get('photo'))
+    file_hash = hashlib.sha256(content).hexdigest()
+    if ReportPhoto.objects.filter(report=report, file_hash=file_hash).exists():
+        raise ApiError(409, 'duplicate_photo', 'This photo was already added to the report.')
+
+    photo = ReportPhoto(report=report, file_hash=file_hash, content_type=content_type)
+    photo.file.save(f'{file_hash}{photo.extension}', ContentFile(content), save=False)
     try:
-        report = Report.objects.get(id=report_id)
-        history_data = ReportStatusHistory.objects.filter(report=report).select_related('new_status')
-        
-        detail = {
-            'id': str(report.id),
-            'title': report.title,
-            'description': report.description,
-            'gps_coords': str(report.gps_coords) if report.gps_coords else None,
-            'category_name': report.category.name if report.category else None,
-            'creator_display_name': report.creator.display_name,
-            'created_at': report.created_at.isoformat(),
-            'status_history': [{
-                'status_name': hist.new_status.name,
-                'changed_at': hist.changed_at.isoformat(),
-                'changed_by_display_name': hist.changed_by.display_name if hist.changed_by else None
-            } for hist in history_data]
-        }
-        return JsonResponse(detail)
-    except Report.DoesNotExist:
-        return JsonResponse({"error": "Report not found"}, status=404)
+        with transaction.atomic(using=DB):
+            photo.save()
+            Report.objects.filter(pk=report.pk).update(updated_at=timezone.now())
+    except IntegrityError:
+        photo.file.delete(save=False)
+        raise ApiError(409, 'duplicate_photo', 'This photo was already added to the report.')
+    return ok(photo_to_dict(photo, request), status=201)
 
-def marker_list_api(request):
-    markers = UserMarker.objects.select_related('icon_type', 'owned_by')
-    
-    data = [{
-        'id': str(marker.id),
-        'name': marker.name,
-        'gps': str(marker.gps),
-        'colour': marker.colour,
-        'icon_type_name': marker.icon_type.name if marker.icon_type else None,
-        'owner_display_name': marker.owned_by.display_name
-    } for marker in markers]
-    
-    return JsonResponse(data, safe=False)
 
-def marker_detail_api(request, marker_id):
-    try:
-        marker = UserMarker.objects.get(id=marker_id)
-        
-        detail = {
-            'id': str(marker.id),
-            'name': marker.name,
-            'gps': str(marker.gps),
-            'colour': marker.colour,
-            'icon_type_name': marker.icon_type.name if marker.icon_type else None,
-            'owner_display_name': marker.owned_by.display_name
-        }
-        return JsonResponse(detail)
-    except UserMarker.DoesNotExist:
-        return JsonResponse({"error": "Marker not found"}, status=404)
+# --- Status (administrators) ------------------------------------------------------------------------
+
+@api(['PATCH'])
+@admin_required
+def report_status(request: HttpRequest, report_id: uuid.UUID) -> HttpResponse:
+    v = Validator(request.data)
+    status_names = list(ReportStatusType.objects.order_by('id').values_list('name', flat=True))
+    new_status_name = v.choice('status', status_names)
+    v.raise_if_errors()
+
+    with transaction.atomic(using=DB):
+        # Lock the row so two administrators cannot change the status at the same time
+        report = Report.objects.select_for_update().filter(pk=report_id).first()
+        if report is None:
+            raise NotFound('Report not found.')
+        new_status = ReportStatusType.objects.get(name=new_status_name)
+        if report.status_id == new_status.id:
+            raise ValidationError({'status': f'The report is already {new_status_name}.'})
+        report.status = new_status
+        report.save(update_fields=['status', 'updated_at'])
+        ReportStatusHistory.objects.create(report=report, new_status=new_status, changed_by=request.app_user)
+
+    return ok(report_to_dict(_get_report(request, report_id)))
